@@ -1563,8 +1563,8 @@ export default function TransaksiKeluarPage() {
               <div className="signature-block">
                 {/* Kolom Kiri: Administrator Gudang */}
                 <div className="sig-col">
+                  <p className="invisible select-none">-</p>
                   <p className="sig-title">Administrator Gudang</p>
-                  <p>Kuasa Pengguna Barang</p>
                   <div className="sig-space" />
                   <p>
                     <span className="sig-name">

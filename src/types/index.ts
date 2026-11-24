@@ -78,7 +78,7 @@ export const PENGELOLA_PERSEDIAAN = {
   nama: 'Guspita Karleni, S.Si',
   nip: '199708062025212039',
   jabatan: 'Penata Layanan Operasional',
-  peran: 'Administrator Gudang / Kuasa Pengguna Barang',
+  peran: 'Administrator Gudang',
 };
 
 export const TIM_PEMOHON_LIST: TimPemohon[] = [
