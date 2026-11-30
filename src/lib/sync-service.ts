@@ -290,6 +290,35 @@ export async function pushTransaksiKeluar(trx: TransaksiKeluar): Promise<boolean
   }
 }
 
+export async function updateTransaksiKeluarRemote(
+  trx: TransaksiKeluar,
+  oldNoDokumen: string
+): Promise<{ ok: boolean; error?: string; status?: number }> {
+  try {
+    const res = await fetch('/api/transaksi-keluar', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...trx,
+        old_no_dokumen: oldNoDokumen,
+        force_update: true,
+      }),
+    });
+    if (!res.ok) {
+      let errMsg = `Gagal menyimpan ke server (HTTP ${res.status}).`;
+      try {
+        const json = await res.json();
+        if (json?.error) errMsg = String(json.error);
+      } catch {}
+      return { ok: false, error: errMsg, status: res.status };
+    }
+    return { ok: true, status: res.status };
+  } catch (e) {
+    console.warn('[Sync] Gagal memperbarui transaksi keluar di database cloud:', e);
+    return { ok: false, error: 'Gagal terhubung ke server. Periksa koneksi internet lalu coba lagi.' };
+  }
+}
+
 export async function deleteTransaksiKeluarRemote(no_dokumen: string): Promise<boolean> {
   try {
     const res = await fetch(`/api/transaksi-keluar?no_dokumen=${encodeURIComponent(no_dokumen)}`, {

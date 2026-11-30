@@ -91,7 +91,109 @@ export async function POST(req: Request) {
       }
     }
 
-    let docNo = body.no_dokumen;
+    let docNo = (body.no_dokumen || '').trim();
+    const totalJumlah = Math.max(
+      1,
+      items.length > 0
+        ? items.reduce((s: number, i: any) => s + (Number(i.jumlah) || 0), 0)
+        : (Number(body.jumlah) || 1)
+    );
+
+    // Helper pembentuk payload update agar kolom top-level & metadata JSON selalu sinkron
+    const buildUpdateData = (fallbackStatus: string) => {
+      const updateData: any = {
+        no_dokumen: docNo,
+        status: body.status || fallbackStatus,
+        id_barang: primaryIdBarang,
+        jumlah: totalJumlah,
+      };
+      if (body.approved_by) updateData.approved_by = body.approved_by;
+      if (body.tanggal) updateData.tanggal = body.tanggal;
+      if (body.nama_tim) updateData.tujuan = body.nama_tim;
+      if (body.penanggung_jawab) updateData.pemohon = body.penanggung_jawab;
+      if (items.length > 0) {
+        updateData.keterangan = JSON.stringify({
+          note: body.keterangan || '',
+          jenis_pengeluaran: body.jenis_pengeluaran || 'habis_pakai',
+          tim_pemohon: body.tim_pemohon || 'tim-sosial',
+          nama_tim: body.nama_tim || 'Tim Sosial',
+          penanggung_jawab: body.penanggung_jawab || 'Pegawai',
+          nip_pj: body.nip_pj || '-',
+          items,
+        });
+      } else if (body.keterangan !== undefined) {
+        updateData.keterangan = typeof body.keterangan === 'string'
+          ? body.keterangan
+          : JSON.stringify(body.keterangan);
+      }
+      return updateData;
+    };
+
+    // Mode Edit Dokumen In-Place (termasuk saat no_dokumen diubah):
+    // Meng-update baris yang sama tanpa insert-lalu-delete agar id, created_at,
+    // created_by, dan approved_by tetap utuh serta tidak ada celah duplikasi.
+    if (body.old_no_dokumen) {
+      const oldNo = String(body.old_no_dokumen).trim();
+      let targetDoc: { id: number; no_dokumen: string; status: string; pemohon: string | null } | null = null;
+
+      const { data: byOldNo } = await supabase
+        .from('transaksi_keluar')
+        .select('id, no_dokumen, status, pemohon')
+        .eq('no_dokumen', oldNo)
+        .maybeSingle();
+      targetDoc = byOldNo;
+
+      const numericId = Number(body.id);
+      if (!targetDoc && Number.isInteger(numericId) && numericId > 0 && numericId <= 2147483647) {
+        const { data: byId } = await supabase
+          .from('transaksi_keluar')
+          .select('id, no_dokumen, status, pemohon')
+          .eq('id', numericId)
+          .maybeSingle();
+        targetDoc = byId;
+      }
+
+      if (targetDoc) {
+        if (docNo !== targetDoc.no_dokumen) {
+          const { data: conflict } = await supabase
+            .from('transaksi_keluar')
+            .select('id')
+            .eq('no_dokumen', docNo)
+            .neq('id', targetDoc.id)
+            .maybeSingle();
+          if (conflict) {
+            return NextResponse.json(
+              { error: `Nomor dokumen ${docNo} sudah dipakai dokumen lain.` },
+              { status: 409 }
+            );
+          }
+        }
+
+        const updateData = buildUpdateData(targetDoc.status);
+        const { data, error } = await supabase
+          .from('transaksi_keluar')
+          .update(updateData)
+          .eq('id', targetDoc.id)
+          .select();
+        if (error) {
+          return NextResponse.json({ error: error.message }, { status: 400 });
+        }
+        return NextResponse.json({ success: true, data });
+      }
+
+      // Record lama belum ada di cloud — pastikan nomor baru tidak menimpa dokumen lain
+      const { data: conflict } = await supabase
+        .from('transaksi_keluar')
+        .select('id')
+        .eq('no_dokumen', docNo)
+        .maybeSingle();
+      if (conflict) {
+        return NextResponse.json(
+          { error: `Nomor dokumen ${docNo} sudah dipakai dokumen lain.` },
+          { status: 409 }
+        );
+      }
+    }
 
     // Cek apakah no_dokumen ini sudah ada di database
     const { data: existingDoc } = await supabase
@@ -107,30 +209,7 @@ export async function POST(req: Request) {
 
       if (isStatusUpdate || isSameRecord || isForcedUpdate) {
         // Pembaruan status (approval / rejection / edit) pada dokumen yang sama
-        const updateData: any = {
-          status: body.status || existingDoc.status,
-        };
-        if (body.approved_by) updateData.approved_by = body.approved_by;
-        // Edit dokumen (mis. perbaikan Penanggung Jawab / tim pemohon)
-        if (body.tanggal) updateData.tanggal = body.tanggal;
-        if (body.nama_tim) updateData.tujuan = body.nama_tim;
-        if (body.penanggung_jawab) updateData.pemohon = body.penanggung_jawab;
-        if (Array.isArray(body.items) && body.items.length > 0) {
-          // Pertahankan metadata dokumen lengkap (items multi-barang, jenis, PJ, dll.)
-          updateData.keterangan = JSON.stringify({
-            note: body.keterangan || '',
-            jenis_pengeluaran: body.jenis_pengeluaran || 'habis_pakai',
-            tim_pemohon: body.tim_pemohon || 'tim-sosial',
-            nama_tim: body.nama_tim || 'Tim Sosial',
-            penanggung_jawab: body.penanggung_jawab || 'Pegawai',
-            nip_pj: body.nip_pj || '-',
-            items: body.items,
-          });
-        } else if (body.keterangan) {
-          updateData.keterangan = typeof body.keterangan === 'string'
-            ? body.keterangan
-            : JSON.stringify(body.keterangan);
-        }
+        const updateData = buildUpdateData(existingDoc.status);
         const { data, error } = await supabase
           .from('transaksi_keluar')
           .update(updateData)
@@ -161,7 +240,7 @@ export async function POST(req: Request) {
     const payload = {
       no_dokumen: docNo,
       id_barang: primaryIdBarang,
-      jumlah: body.jumlah || (items.reduce((s: number, i: any) => s + (i.jumlah || 0), 0)) || 1,
+      jumlah: totalJumlah,
       tanggal: body.tanggal || new Date().toISOString().split('T')[0],
       tujuan: body.nama_tim || body.tujuan || 'Kantor BPS',
       pemohon: body.penanggung_jawab || body.pemohon || 'Pegawai',

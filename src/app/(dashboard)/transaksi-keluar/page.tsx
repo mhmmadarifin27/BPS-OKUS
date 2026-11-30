@@ -14,7 +14,7 @@ import SearchableSelect from '@/components/SearchableSelect';
 import {
   fetchAndSyncTransaksiKeluar,
   pushTransaksiKeluar,
-  deleteTransaksiKeluarRemote,
+  updateTransaksiKeluarRemote,
   fetchAndSyncBarang,
   updateBarangStockRemote,
 } from '@/lib/sync-service';
@@ -40,6 +40,8 @@ export default function TransaksiKeluarPage() {
   const [editDocTim, setEditDocTim] = useState<string>('');
   const [editDocKeterangan, setEditDocKeterangan] = useState<string>('');
   const [editDocItems, setEditDocItems] = useState<FormItem[]>([]);
+  const [isSavingDocEdit, setIsSavingDocEdit] = useState<boolean>(false);
+  const [editDocError, setEditDocError] = useState<string | null>(null);
 
   const [timList, setTimList] = useState<TimPemohon[]>(() => {
     if (typeof window !== 'undefined') {
@@ -83,7 +85,7 @@ export default function TransaksiKeluarPage() {
   const [tglPermintaan, setTglPermintaan] = useState<string>(new Date().toISOString().split('T')[0]);
   const [keteranganPermintaan, setKeteranganPermintaan] = useState<string>('');
   const [transaksiList, setTransaksiList] = useState<TransaksiKeluar[]>([...mockTransaksiKeluar]);
-  const [userRole, setUserRole] = useState<'admin' | 'user'>('admin');
+  const [userRole, setUserRole] = useState<'admin' | 'user'>('user');
   const [isSyncing, setIsSyncing] = useState(false);
 
   useEffect(() => {
@@ -91,7 +93,7 @@ export default function TransaksiKeluarPage() {
     if (stored) {
       try {
         const u = JSON.parse(stored);
-        setUserRole(u.role);
+        setUserRole(u.role === 'admin' ? 'admin' : 'user');
       } catch (e) {
         console.error(e);
       }
@@ -206,6 +208,11 @@ export default function TransaksiKeluarPage() {
   }, []);
 
   const isUser = userRole === 'user';
+  const isAdmin = userRole === 'admin';
+  const canEditDoc = (trx: TransaksiKeluar) => {
+    const docStatus = trx.status || 'approved';
+    return docStatus === 'pending' || (isAdmin && docStatus === 'approved');
+  };
 
   const filtered = transaksiList.filter(t => {
     const matchSearch = t.no_dokumen.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -310,12 +317,14 @@ export default function TransaksiKeluarPage() {
   // Buka modal edit lengkap dokumen yang sudah diajukan
   // (No. Dokumen, Tanggal, Barang, Jumlah, Pemohon & Tim)
   const handleOpenDocEdit = (trx: TransaksiKeluar) => {
+    if (!canEditDoc(trx)) return;
     const match = timList.find(t => t.id === trx.tim_pemohon) ||
       timList.find(t => t.nama_tim === trx.nama_tim);
     setEditDocTim(match?.id || timList[0]?.id || '');
     setEditDocNo(trx.no_dokumen);
     setEditDocTanggal((trx.tanggal || new Date().toISOString().split('T')[0]).slice(0, 10));
     setEditDocKeterangan(trx.keterangan || '');
+    setEditDocError(null);
     setEditDocItems(
       trx.items && trx.items.length > 0
         ? trx.items.map(it => ({ id_barang: it.id_barang, jumlah: it.jumlah, keterangan: it.keterangan || '' }))
@@ -343,16 +352,28 @@ export default function TransaksiKeluarPage() {
   };
 
   // Simpan perubahan lengkap dokumen:
-  // - Nomor dokumen diunggah ke cloud; jika diganti, dokumen lama dihapus agar tidak dobel
+  // - Pegawai hanya boleh mengedit dokumen berstatus 'pending'
+  // - Admin boleh mengedit dokumen 'pending' maupun 'approved' (ditolak tetap terkunci)
   // - Dokumen yang sudah disetujui otomatis menyesuaikan stok gudang (delta lama vs baru)
   const handleSaveDocEdit = async () => {
-    if (!editDocTarget) return;
+    if (!editDocTarget || isSavingDocEdit) return;
+    setEditDocError(null);
 
-    // Cegah race condition: jika selagi modal terbuka dokumen ini sudah
-    // disetujui/ditolak admin (status terbaru dari cloud), tolak penyimpanan.
-    const latestTrx = transaksiList.find(t => t.id === editDocTarget.id);
-    const latestStatus = latestTrx?.status || editDocTarget.status || 'approved';
-    if (latestStatus !== 'pending') {
+    const failEdit = (msg: string) => {
+      setEditDocError(msg);
+      setNotification({ type: 'error', message: msg });
+      setTimeout(() => setNotification(null), 5000);
+    };
+
+    // Gunakan versi dokumen terbaru dari state/cloud sebagai basis validasi & selisih stok
+    const latestTrx = transaksiList.find(
+      t => t.id === editDocTarget.id || t.no_dokumen === editDocTarget.no_dokumen
+    );
+    const baselineTrx = latestTrx || editDocTarget;
+    const latestStatus = baselineTrx.status || 'approved';
+
+    // Pegawai: cegah race condition jika dokumen keburu disetujui/ditolak admin
+    if (isUser && latestStatus !== 'pending') {
       setEditDocTarget(null);
       setNotification({
         type: 'error',
@@ -362,43 +383,57 @@ export default function TransaksiKeluarPage() {
       return;
     }
 
+    // Admin: dokumen yang sudah ditolak tetap terkunci
+    if (isAdmin && latestStatus === 'rejected') {
+      setEditDocTarget(null);
+      setNotification({
+        type: 'error',
+        message: `Dokumen ${editDocTarget.no_dokumen} berstatus ditolak — tidak dapat diedit.`,
+      });
+      setTimeout(() => setNotification(null), 5000);
+      return;
+    }
+
     const noBaru = (editDocNo || '').trim();
     if (!noBaru) {
-      setNotification({ type: 'error', message: 'Nomor dokumen tidak boleh kosong.' });
-      setTimeout(() => setNotification(null), 4000);
+      failEdit('Nomor dokumen tidak boleh kosong.');
       return;
     }
 
     const timObj = timList.find(t => t.id === editDocTim) ||
       timList.find(t => t.id === editDocTarget.tim_pemohon);
     if (!timObj) {
-      setNotification({ type: 'error', message: 'Tim pemohon tidak ditemukan. Silakan pilih ulang Tim & PJ.' });
-      setTimeout(() => setNotification(null), 4000);
+      failEdit('Tim pemohon tidak ditemukan. Silakan pilih ulang Tim & PJ.');
       return;
     }
 
     // Nomor dokumen harus unik (tidak dipakai dokumen lain)
+    const oldNo = baselineTrx.no_dokumen;
     const knownDocs = new Set<string>();
-    transaksiList.forEach(t => { if (t?.no_dokumen && t.id !== editDocTarget.id) knownDocs.add(t.no_dokumen); });
+    transaksiList.forEach(t => {
+      if (t?.no_dokumen && String(t.id) !== String(baselineTrx.id) && t.no_dokumen !== oldNo) {
+        knownDocs.add(t.no_dokumen);
+      }
+    });
     try {
       const storedList = JSON.parse(localStorage.getItem('sipersedia_transaksi_keluar') || '[]');
       if (Array.isArray(storedList)) {
-        storedList.forEach((t: any) => { if (t?.no_dokumen && String(t.id) !== String(editDocTarget.id)) knownDocs.add(t.no_dokumen); });
+        storedList.forEach((t: any) => {
+          if (t?.no_dokumen && String(t.id) !== String(baselineTrx.id) && t.no_dokumen !== oldNo) {
+            knownDocs.add(t.no_dokumen);
+          }
+        });
       }
     } catch {}
     if (knownDocs.has(noBaru)) {
-      setNotification({
-        type: 'error',
-        message: `Nomor dokumen ${noBaru} sudah dipakai dokumen lain. Gunakan nomor yang berbeda.`,
-      });
-      setTimeout(() => setNotification(null), 4500);
+      failEdit(`Nomor dokumen ${noBaru} sudah dipakai dokumen lain. Gunakan nomor yang berbeda.`);
       return;
     }
 
     // Validasi stok: agregat jumlah per barang (semua baris digabung).
     // Dokumen approved: stok saat ini sudah dikurangi jumlah lama dokumen ini,
     // jadi batas atas = stok saat ini + jumlah lama. Dokumen pending: stok penuh.
-    const oldDocApproved = editDocTarget.status === 'approved';
+    const oldDocApproved = latestStatus === 'approved';
     const qtyPerBarang = new Map<number, number>();
     editDocItems.forEach(fItem => {
       const id = Number(fItem.id_barang);
@@ -406,7 +441,7 @@ export default function TransaksiKeluarPage() {
       qtyPerBarang.set(id, (qtyPerBarang.get(id) || 0) + (Number(fItem.jumlah) || 0));
     });
     const oldQtyPerBarang = new Map<number, number>();
-    (editDocTarget.items || []).forEach(it => {
+    (baselineTrx.items || []).forEach(it => {
       oldQtyPerBarang.set(it.id_barang, (oldQtyPerBarang.get(it.id_barang) || 0) + (it.jumlah || 0));
     });
 
@@ -415,20 +450,12 @@ export default function TransaksiKeluarPage() {
       const maxAvailable = (bObj ? bObj.stok : 0) + (oldDocApproved ? (oldQtyPerBarang.get(bId) || 0) : 0);
 
       if (qty <= 0) {
-        setNotification({
-          type: 'error',
-          message: `Jumlah untuk barang "${bObj?.nama_barang || `Item #${bId}`}" harus lebih dari 0.`,
-        });
-        setTimeout(() => setNotification(null), 4500);
+        failEdit(`Jumlah untuk barang "${bObj?.nama_barang || `Item #${bId}`}" harus lebih dari 0.`);
         return;
       }
 
       if (qty > maxAvailable) {
-        setNotification({
-          type: 'error',
-          message: `Jumlah untuk "${bObj?.nama_barang || `Item #${bId}`}" (${qty}) melebihi stok yang tersedia! Maksimal: ${maxAvailable} ${bObj?.satuan?.nama_satuan || 'unit'}.`,
-        });
-        setTimeout(() => setNotification(null), 5000);
+        failEdit(`Jumlah untuk "${bObj?.nama_barang || `Item #${bId}`}" (${qty}) melebihi stok yang tersedia! Maksimal: ${maxAvailable} ${bObj?.satuan?.nama_satuan || 'unit'}.`);
         return;
       }
     }
@@ -439,66 +466,83 @@ export default function TransaksiKeluarPage() {
         id_barang: fItem.id_barang,
         jumlah: Number(fItem.jumlah) || 1,
         keterangan: (fItem.keterangan || '').trim(),
-        jenis_pengeluaran: editDocTarget.jenis_pengeluaran || 'habis_pakai',
+        jenis_pengeluaran: baselineTrx.jenis_pengeluaran || 'habis_pakai',
         barang: bObj,
       };
     });
 
-    const oldNo = editDocTarget.no_dokumen;
     const noChanged = noBaru !== oldNo;
     const updatedTrx: TransaksiKeluar = {
-      ...editDocTarget,
+      ...baselineTrx,
       no_dokumen: noBaru,
       tanggal: editDocTanggal,
       tim_pemohon: timObj.id,
       nama_tim: timObj.nama_tim,
       penanggung_jawab: formatNamaPJ(timObj.penanggung_jawab),
       nip_pj: timObj.nip_pj,
+      status: latestStatus,
       items: preparedItems,
       keterangan: (editDocKeterangan || '').trim(),
     };
 
-    // Simpan lokal dulu agar UI langsung update
-    const updatedList = transaksiList.map(t => t.id === editDocTarget.id ? updatedTrx : t);
-    setTransaksiList(updatedList);
-    localStorage.setItem('sipersedia_transaksi_keluar', JSON.stringify(updatedList));
-    // Tutup preview cetak jika dokumen yang diedit sedang dibuka (agar tidak menampilkan data lama)
-    setShowPrintPreview(prev => (prev && prev.id === editDocTarget.id ? null : prev));
-
+    let stockAdjusted = false;
+    setIsSavingDocEdit(true);
     (window as any).__stockUpdating = true;
     try {
-      // 1) Kirim dokumen terbaru ke cloud (force update jika nomor tidak berubah)
-      await pushTransaksiKeluar({ ...updatedTrx, force_update: !noChanged } as any);
-
-      // 2) Jika nomor dokumen diganti, hapus record lama di cloud agar tidak dobel
-      if (noChanged) {
-        await deleteTransaksiKeluarRemote(oldNo);
+      // 1) Simpan perubahan dokumen in-place ke cloud DULU sebelum menyentuh stok
+      const saveRes = await updateTransaksiKeluarRemote(updatedTrx, oldNo);
+      if (!saveRes.ok) {
+        failEdit(saveRes.error || 'Gagal menyimpan perubahan dokumen ke server. Silakan coba lagi.');
+        return;
       }
 
-      // 3) Dokumen yang sudah disetujui: sesuaikan stok gudang (lama vs baru)
+      // 2) Perbarui state lokal & tutup preview cetak jika dokumen yang diedit sedang dibuka
+      const updatedList = transaksiList.map(t => (t.id === baselineTrx.id || t.no_dokumen === oldNo) ? updatedTrx : t);
+      setTransaksiList(updatedList);
+      localStorage.setItem('sipersedia_transaksi_keluar', JSON.stringify(updatedList));
+      setShowPrintPreview(prev => (prev && (prev.id === baselineTrx.id || prev.no_dokumen === oldNo) ? null : prev));
+
+      // 3) Dokumen yang sudah disetujui: sesuaikan stok gudang (lama vs baru) secara berurutan
+      let latestBarangSnapshot = [...barangList];
       if (oldDocApproved) {
         const deltaMap = new Map<number, number>();
         oldQtyPerBarang.forEach((q, id) => deltaMap.set(id, (deltaMap.get(id) || 0) + q));
         qtyPerBarang.forEach((q, id) => deltaMap.set(id, (deltaMap.get(id) || 0) - q));
 
-        const nextBarang = [...barangList];
-        const stockUpdates: Promise<boolean>[] = [];
+        const pendingStockUpdates: Array<{ bId: number; newStock: number }> = [];
         deltaMap.forEach((delta, bId) => {
           if (!delta) return;
-          const idx = nextBarang.findIndex(b => b.id === bId);
+          const idx = latestBarangSnapshot.findIndex(b => b.id === bId);
           if (idx === -1) return;
-          const newStock = Math.max(0, nextBarang[idx].stok + delta); // positif = kembali, negatif = keluar
-          stockUpdates.push(updateBarangStockRemote(bId, newStock));
-          nextBarang[idx] = { ...nextBarang[idx], stok: newStock };
+          const newStock = Math.max(0, latestBarangSnapshot[idx].stok + delta); // positif = kembali, negatif = keluar
+          pendingStockUpdates.push({ bId, newStock });
+          latestBarangSnapshot[idx] = { ...latestBarangSnapshot[idx], stok: newStock };
         });
-        if (stockUpdates.length > 0) {
-          setBarangList(nextBarang);
-          localStorage.setItem('sipersedia_barang_list', JSON.stringify(nextBarang));
-          await Promise.all(stockUpdates);
+
+        if (pendingStockUpdates.length > 0) {
+          stockAdjusted = true;
+          setBarangList(latestBarangSnapshot);
+          localStorage.setItem('sipersedia_barang_list', JSON.stringify(latestBarangSnapshot));
+          // Sekuensial agar update baseline cadangan pada dokumen multi-barang tidak saling menimpa
+          for (const upd of pendingStockUpdates) {
+            await updateBarangStockRemote(upd.bId, upd.newStock);
+          }
         }
+      }
+
+      // 4) Tarik ulang data terbaru dari cloud agar state & stok 100% sinkron dengan database
+      const syncedBarang = await fetchAndSyncBarang();
+      if (syncedBarang) {
+        latestBarangSnapshot = syncedBarang;
+        setBarangList(syncedBarang);
+      }
+      const syncedTrx = await fetchAndSyncTransaksiKeluar(latestBarangSnapshot);
+      if (syncedTrx) {
+        setTransaksiList(syncedTrx);
       }
     } finally {
       (window as any).__stockUpdating = false;
+      setIsSavingDocEdit(false);
     }
 
     // Laporan & rekap cache harus dihitung ulang karena data berubah
@@ -512,7 +556,7 @@ export default function TransaksiKeluarPage() {
       message:
         `Dokumen ${noBaru} berhasil diperbarui` +
         (noChanged ? ` (nomor lama ${oldNo} diganti)` : '') +
-        (oldDocApproved ? ' & stok gudang otomatis disesuaikan.' : '.'),
+        (oldDocApproved && stockAdjusted ? ' & stok gudang otomatis disesuaikan.' : '.'),
     });
     setTimeout(() => setNotification(null), 4500);
   };
@@ -907,12 +951,16 @@ export default function TransaksiKeluarPage() {
                         </>
                       )}
 
-                      {/* Tombol edit lengkap dokumen — HANYA untuk yang belum disetujui/ditolak */}
-                      {status === 'pending' && (
+                      {/* Tombol edit lengkap dokumen — Pegawai: hanya pending; Admin: pending & disetujui */}
+                      {canEditDoc(trx) && (
                         <button
                           onClick={() => handleOpenDocEdit(trx)}
                           className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-200 transition-colors shadow-xs"
-                          title="Edit dokumen: No. Dokumen, Barang, Satuan, Jumlah, Pemohon & Tim"
+                          title={
+                            status === 'approved'
+                              ? 'Edit dokumen yang sudah disetujui (stok gudang otomatis disesuaikan)'
+                              : 'Edit dokumen: No. Dokumen, Barang, Satuan, Jumlah, Pemohon & Tim'
+                          }
                         >
                           <Edit2 className="w-3.5 h-3.5" />
                           <span>Edit</span>
@@ -1168,33 +1216,74 @@ export default function TransaksiKeluarPage() {
       </div>
 
       {/* Modal Edit Dokumen (No. Dokumen, Tanggal, Barang, Satuan, Jumlah, Pemohon & Tim) */}
-      {editDocTarget && (
+      {editDocTarget && (() => {
+        const latestModalTrx = transaksiList.find(
+          t => t.id === editDocTarget.id || t.no_dokumen === editDocTarget.no_dokumen
+        ) || editDocTarget;
+        const isEditingApproved = (latestModalTrx.status || 'approved') === 'approved';
+        return (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 animate-fade-in">
           <div className="bg-white rounded-2xl shadow-2xl w-full max-w-xl max-h-[92vh] overflow-y-auto animate-slide-in-up">
             <div className="flex items-center justify-between p-5 border-b border-dark-100 sticky top-0 bg-white z-10">
               <div>
-                <h2 className="text-lg font-bold text-dark-800">Edit Dokumen Permintaan</h2>
+                <h2 className="text-lg font-bold text-dark-800">
+                  {isEditingApproved ? 'Edit Dokumen Pengeluaran (Disetujui)' : 'Edit Dokumen Permintaan'}
+                </h2>
                 <p className="text-xs text-dark-400 mt-0.5">
                   Perbaikan untuk dokumen <span className="font-mono font-semibold text-bps-blue">{editDocTarget.no_dokumen}</span>
                 </p>
               </div>
-              <button onClick={() => setEditDocTarget(null)} className="p-1.5 rounded-lg text-dark-400 hover:bg-dark-50">
+              <button
+                onClick={() => !isSavingDocEdit && setEditDocTarget(null)}
+                disabled={isSavingDocEdit}
+                className="p-1.5 rounded-lg text-dark-400 hover:bg-dark-50 disabled:opacity-50"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <div className="p-5 space-y-4">
+              {/* Error banner inline di dalam modal agar selalu terlihat jelas */}
+              {editDocError && (
+                <div className="p-3 bg-rose-50 rounded-xl border border-rose-200 text-xs text-rose-800 flex items-start justify-between gap-2 animate-fade-in">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 flex-shrink-0 mt-0.5" />
+                    <span className="font-medium leading-relaxed">{editDocError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setEditDocError(null)}
+                    className="p-0.5 rounded text-rose-600 hover:bg-rose-100"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
               {/* Info status dokumen */}
-              <div className="p-3 bg-amber-50 rounded-xl border border-amber-200 text-xs">
-                <p className="font-bold text-amber-800 flex items-center gap-1.5">
-                  <AlertTriangle className="w-3.5 h-3.5" /> Dokumen masih menunggu persetujuan
-                </p>
-                <p className="text-dark-600 mt-1 leading-relaxed">
-                  Semua isian dapat diperbaiki di sini: nomor dokumen, barang, jumlah, maupun Pemohon &amp; Tim.
-                  Stok gudang belum berubah karena permintaan ini belum disetujui.
-                  Dokumen yang sudah <strong>disetujui</strong> atau <strong>ditolak</strong> tidak dapat diedit lagi.
-                </p>
-              </div>
+              {isEditingApproved ? (
+                <div className="p-3 bg-sky-50 rounded-xl border border-sky-200 text-xs">
+                  <p className="font-bold text-sky-800 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5" /> Mode Edit Admin — Dokumen Sudah Disetujui
+                  </p>
+                  <p className="text-dark-600 mt-1 leading-relaxed">
+                    Dokumen ini sudah berstatus <strong>Disetujui</strong> dan stok gudang telah terpotong.
+                    Jika Anda mengubah barang atau jumlah, <strong>stok gudang akan otomatis disesuaikan</strong> (dikembalikan bila dikurangi/dihapus, atau dikurangi tambahan bila ditambah) serta Laporan &amp; Kartu Kendali ikut diperbarui.
+                  </p>
+                </div>
+              ) : (
+                <div className="p-3 bg-amber-50 rounded-xl border border-amber-200 text-xs">
+                  <p className="font-bold text-amber-800 flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5" /> Dokumen masih menunggu persetujuan
+                  </p>
+                  <p className="text-dark-600 mt-1 leading-relaxed">
+                    Semua isian dapat diperbaiki di sini: nomor dokumen, barang, jumlah, maupun Pemohon &amp; Tim.
+                    Stok gudang belum berubah karena permintaan ini belum disetujui.
+                    {isUser && (
+                      <> Dokumen yang sudah <strong>disetujui</strong> atau <strong>ditolak</strong> tidak dapat diedit lagi oleh pegawai.</>
+                    )}
+                  </p>
+                </div>
+              )}
 
               {/* No. Dokumen & Tanggal */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1309,8 +1398,8 @@ export default function TransaksiKeluarPage() {
 
                       {(() => {
                         const selBarang = barangList.find(b => b.id === fItem.id_barang) || mockBarang.find(b => b.id === fItem.id_barang);
-                        const oldApprovedQty = editDocTarget?.status === 'approved'
-                          ? (editDocTarget.items || [])
+                        const oldApprovedQty = isEditingApproved
+                          ? (latestModalTrx?.items || [])
                               .filter(it => it.id_barang === fItem.id_barang)
                               .reduce((s, it) => s + (it.jumlah || 0), 0)
                           : 0;
@@ -1397,17 +1486,35 @@ export default function TransaksiKeluarPage() {
             </div>
 
             <div className="flex items-center justify-end gap-3 p-5 border-t border-dark-100 bg-dark-50 rounded-b-2xl">
-              <button onClick={() => setEditDocTarget(null)} className="btn-secondary">
+              <button
+                onClick={() => setEditDocTarget(null)}
+                disabled={isSavingDocEdit}
+                className="btn-secondary disabled:opacity-50"
+              >
                 Batal
               </button>
-              <button onClick={handleSaveDocEdit} className="btn-primary">
-                <CheckCircle2 className="w-4 h-4" />
-                Simpan Perubahan
+              <button
+                onClick={handleSaveDocEdit}
+                disabled={isSavingDocEdit}
+                className="btn-primary disabled:opacity-60"
+              >
+                {isSavingDocEdit ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    Menyimpan...
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-4 h-4" />
+                    Simpan Perubahan
+                  </>
+                )}
               </button>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Print Preview — SURAT PERMINTAAN BARANG ATK/CETAKAN/DLL (Persis Format Gambar) */}
       {showPrintPreview && (
