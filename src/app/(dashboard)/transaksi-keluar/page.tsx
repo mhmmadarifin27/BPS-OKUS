@@ -1226,9 +1226,7 @@ export default function TransaksiKeluarPage() {
           <div className="bg-white rounded-2xl shadow-2xl w-full max-w-xl max-h-[92vh] overflow-y-auto animate-slide-in-up">
             <div className="flex items-center justify-between p-5 border-b border-dark-100 sticky top-0 bg-white z-10">
               <div>
-                <h2 className="text-lg font-bold text-dark-800">
-                  {isEditingApproved ? 'Edit Dokumen Pengeluaran (Disetujui)' : 'Edit Dokumen Permintaan'}
-                </h2>
+                <h2 className="text-lg font-bold text-dark-800">Edit Dokumen</h2>
                 <p className="text-xs text-dark-400 mt-0.5">
                   Perbaikan untuk dokumen <span className="font-mono font-semibold text-bps-blue">{editDocTarget.no_dokumen}</span>
                 </p>
@@ -1257,31 +1255,6 @@ export default function TransaksiKeluarPage() {
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
-                </div>
-              )}
-              {/* Info status dokumen */}
-              {isEditingApproved ? (
-                <div className="p-3 bg-sky-50 rounded-xl border border-sky-200 text-xs">
-                  <p className="font-bold text-sky-800 flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5" /> Mode Edit Admin — Dokumen Sudah Disetujui
-                  </p>
-                  <p className="text-dark-600 mt-1 leading-relaxed">
-                    Dokumen ini sudah berstatus <strong>Disetujui</strong> dan stok gudang telah terpotong.
-                    Jika Anda mengubah barang atau jumlah, <strong>stok gudang akan otomatis disesuaikan</strong> (dikembalikan bila dikurangi/dihapus, atau dikurangi tambahan bila ditambah) serta Laporan &amp; Kartu Kendali ikut diperbarui.
-                  </p>
-                </div>
-              ) : (
-                <div className="p-3 bg-amber-50 rounded-xl border border-amber-200 text-xs">
-                  <p className="font-bold text-amber-800 flex items-center gap-1.5">
-                    <AlertTriangle className="w-3.5 h-3.5" /> Dokumen masih menunggu persetujuan
-                  </p>
-                  <p className="text-dark-600 mt-1 leading-relaxed">
-                    Semua isian dapat diperbaiki di sini: nomor dokumen, barang, jumlah, maupun Pemohon &amp; Tim.
-                    Stok gudang belum berubah karena permintaan ini belum disetujui.
-                    {isUser && (
-                      <> Dokumen yang sudah <strong>disetujui</strong> atau <strong>ditolak</strong> tidak dapat diedit lagi oleh pegawai.</>
-                    )}
-                  </p>
                 </div>
               )}
 
