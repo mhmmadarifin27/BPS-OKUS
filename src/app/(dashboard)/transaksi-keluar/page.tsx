@@ -3,7 +3,7 @@
 import { useState, useEffect } from 'react';
 import {
   ArrowUpFromLine, Plus, Search, Printer, Edit2, Trash2,
-  X, FileText, CheckCircle2, AlertTriangle, RefreshCw
+  X, FileText, CheckCircle2, AlertTriangle, RefreshCw, Download
 } from 'lucide-react';
 import { mockTransaksiKeluar, mockBarang } from '@/lib/mock-data';
 import { TIM_PEMOHON_LIST, getStoredTimList, formatNamaPJ, TimPemohon } from '@/types';
@@ -18,6 +18,7 @@ import {
   fetchAndSyncBarang,
   updateBarangStockRemote,
 } from '@/lib/sync-service';
+import { downloadSpbPdf, downloadSpbDocx } from '@/lib/spb-document';
 
 interface FormItem {
   id_barang: number;
@@ -32,6 +33,7 @@ export default function TransaksiKeluarPage() {
   const [filterBarang, setFilterBarang] = useState<string>('all');
   const [showPrintPreview, setShowPrintPreview] = useState<TransaksiKeluar | null>(null);
   const [tglCetakDokumen, setTglCetakDokumen] = useState(() => new Date().toISOString().split('T')[0]);
+  const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [editItem, setEditItem] = useState<TransaksiKeluar | null>(null);
   const [notification, setNotification] = useState<{ type: 'success' | 'info' | 'error'; message: string } | null>(null);
   const [editDocTarget, setEditDocTarget] = useState<TransaksiKeluar | null>(null);
@@ -701,7 +703,45 @@ export default function TransaksiKeluarPage() {
       message: `Surat permintaan ${newTrx.no_dokumen} berhasil diajukan! Menunggu persetujuan dari Admin Gudang.`,
     });
     setTimeout(() => setNotification(null), 4000);
-    setShowPrintPreview(newTrx);
+    handleOpenPrintPreview(newTrx);
+  };
+
+  const handleOpenPrintPreview = (trx: TransaksiKeluar) => {
+    const initialDate = (trx.tanggal || new Date().toISOString().split('T')[0]).slice(0, 10);
+    setTglCetakDokumen(initialDate);
+    setShowPrintPreview(trx);
+  };
+
+  const handleDownloadDocument = async (
+    trx: TransaksiKeluar,
+    format: 'pdf' | 'docx',
+    customDate?: string
+  ) => {
+    const key = `${format}-${trx.id}`;
+    if (downloadingKey) return;
+    setDownloadingKey(key);
+    try {
+      const effectiveDate = (customDate || trx.tanggal || new Date().toISOString().split('T')[0]).slice(0, 10);
+      if (format === 'docx') {
+        await downloadSpbDocx(trx, effectiveDate);
+      } else {
+        await downloadSpbPdf(trx, effectiveDate);
+      }
+      setNotification({
+        type: 'success',
+        message: `Dokumen ${trx.no_dokumen} (${format.toUpperCase()}) berhasil diunduh.`,
+      });
+      setTimeout(() => setNotification(null), 3500);
+    } catch (err) {
+      console.error('[Download SPB Error]:', err);
+      setNotification({
+        type: 'error',
+        message: `Gagal mengunduh dokumen ${trx.no_dokumen}. Silakan coba lagi.`,
+      });
+      setTimeout(() => setNotification(null), 4500);
+    } finally {
+      setDownloadingKey(null);
+    }
   };
 
   const handlePrint = () => {
@@ -967,9 +1007,26 @@ export default function TransaksiKeluarPage() {
                         </button>
                       )}
 
+                      {/* Tombol Download Dokumen PDF (1-klik untuk Pegawai & Admin, siap disisipi TTD scan & arsip) */}
+                      {status !== 'rejected' && (
+                        <button
+                          onClick={() => handleDownloadDocument(trx, 'pdf')}
+                          disabled={downloadingKey !== null}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 transition-colors shadow-xs disabled:opacity-60"
+                          title="Unduh surat format PDF (siap sisip TTD scan & arsip digital)"
+                        >
+                          {downloadingKey === `pdf-${trx.id}` ? (
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" />
+                          )}
+                          <span>Download</span>
+                        </button>
+                      )}
+
                       {/* Tombol Cetak Surat Permintaan Barang */}
                       <button
-                        onClick={() => setShowPrintPreview(trx)}
+                        onClick={() => handleOpenPrintPreview(trx)}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold bg-bps-blue text-white hover:bg-bps-blue-600 shadow-sm transition-all"
                         title="Cetak Formulir Permintaan Barang"
                       >
@@ -1493,14 +1550,14 @@ export default function TransaksiKeluarPage() {
       {showPrintPreview && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4 animate-fade-in">
           <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl max-h-[92vh] overflow-y-auto animate-slide-in-up">
-            <div className="flex items-center justify-between p-4 border-b border-dark-100 no-print sticky top-0 bg-white z-10">
+            <div className="flex flex-wrap items-center justify-between gap-3 p-4 border-b border-dark-100 no-print sticky top-0 bg-white z-10">
               <div className="flex items-center gap-2">
                 <FileText className="w-5 h-5 text-bps-blue" />
                 <h2 className="text-base font-bold text-dark-800">
                   Surat Permintaan Barang ATK/Cetakan/DLL
                 </h2>
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2">
                 <div className="flex items-center gap-1.5 bg-dark-50 border border-dark-200 rounded-lg px-2.5 py-1">
                   <span className="text-xs font-medium text-dark-600">Tanggal Dokumen:</span>
                   <input
@@ -1508,9 +1565,35 @@ export default function TransaksiKeluarPage() {
                     value={tglCetakDokumen}
                     onChange={(e) => setTglCetakDokumen(e.target.value)}
                     className="text-xs bg-white border border-dark-300 rounded px-1.5 py-0.5 text-dark-800 focus:outline-none focus:ring-1 focus:ring-bps-blue"
-                    title="Pilih tanggal cetak dokumen (tanggal tanda tangan akan otomatis menyesuaikan)"
+                    title="Pilih tanggal dokumen (tanggal tanda tangan akan otomatis menyesuaikan)"
                   />
                 </div>
+                <button
+                  onClick={() => handleDownloadDocument(showPrintPreview, 'pdf', tglCetakDokumen)}
+                  disabled={downloadingKey !== null}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 transition-colors disabled:opacity-60"
+                  title="Unduh file PDF siap disisipi TTD scan"
+                >
+                  {downloadingKey === `pdf-${showPrintPreview.id}` ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  <span>PDF</span>
+                </button>
+                <button
+                  onClick={() => handleDownloadDocument(showPrintPreview, 'docx', tglCetakDokumen)}
+                  disabled={downloadingKey !== null}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 transition-colors disabled:opacity-60"
+                  title="Unduh file Word (.docx) untuk menyisipkan TTD scan di Microsoft Word"
+                >
+                  {downloadingKey === `docx-${showPrintPreview.id}` ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FileText className="w-3.5 h-3.5" />
+                  )}
+                  <span>Word</span>
+                </button>
                 <button onClick={handlePrint} className="btn-primary text-xs py-2 px-3">
                   <Printer className="w-4 h-4" /> Cetak Dokumen
                 </button>
