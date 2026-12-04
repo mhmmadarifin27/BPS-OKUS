@@ -15,6 +15,7 @@ import {
   fetchAndSyncTransaksiKeluar,
   pushTransaksiKeluar,
   updateTransaksiKeluarRemote,
+  deleteTransaksiKeluarRemote,
   fetchAndSyncBarang,
   updateBarangStockRemote,
 } from '@/lib/sync-service';
@@ -44,6 +45,8 @@ export default function TransaksiKeluarPage() {
   const [editDocItems, setEditDocItems] = useState<FormItem[]>([]);
   const [isSavingDocEdit, setIsSavingDocEdit] = useState<boolean>(false);
   const [editDocError, setEditDocError] = useState<string | null>(null);
+  const [deleteCandidate, setDeleteCandidate] = useState<TransaksiKeluar | null>(null);
+  const [isDeletingDoc, setIsDeletingDoc] = useState<boolean>(false);
 
   const [timList, setTimList] = useState<TimPemohon[]>(() => {
     if (typeof window !== 'undefined') {
@@ -744,6 +747,109 @@ export default function TransaksiKeluarPage() {
     }
   };
 
+  const handleConfirmDelete = async () => {
+    if (!isAdmin || !deleteCandidate || isDeletingDoc) return;
+
+    const latestTrx =
+      transaksiList.find(
+        t => t.id === deleteCandidate.id || t.no_dokumen === deleteCandidate.no_dokumen
+      ) || deleteCandidate;
+    const targetDoc = latestTrx.no_dokumen;
+    const targetStatus = latestTrx.status || 'approved';
+    const shouldRestoreStock = targetStatus === 'approved';
+
+    setIsDeletingDoc(true);
+    (window as any).__stockUpdating = true;
+    try {
+      // 1) Hapus dokumen dari cloud DULU sebelum mengembalikan stok,
+      // agar perhitungan titik awal (baseline) stok di server tepat.
+      const deletedOk = await deleteTransaksiKeluarRemote(targetDoc);
+      if (!deletedOk) {
+        setDeleteCandidate(null);
+        setNotification({
+          type: 'error',
+          message: `Gagal menghapus dokumen ${targetDoc} dari server. Silakan coba lagi.`,
+        });
+        setTimeout(() => setNotification(null), 5000);
+        return;
+      }
+
+      // 2) Hapus dari state lokal & localStorage
+      const updatedTrxList = transaksiList.filter(
+        t => t.id !== latestTrx.id && t.no_dokumen !== targetDoc
+      );
+      setTransaksiList(updatedTrxList);
+      localStorage.setItem('sipersedia_transaksi_keluar', JSON.stringify(updatedTrxList));
+      setShowPrintPreview(prev =>
+        prev && (prev.id === latestTrx.id || prev.no_dokumen === targetDoc) ? null : prev
+      );
+      setEditDocTarget(prev =>
+        prev && (prev.id === latestTrx.id || prev.no_dokumen === targetDoc) ? null : prev
+      );
+
+      // 3) Jika dokumen sudah disetujui, kembalikan stok gudang secara berurutan
+      let latestBarangSnapshot = [...barangList];
+      if (shouldRestoreStock) {
+        const restoreQtyPerBarang = new Map<number, number>();
+        (latestTrx.items || []).forEach(it => {
+          const id = Number(it.id_barang);
+          const qty = Number(it.jumlah) || 0;
+          if (id && qty > 0) {
+            restoreQtyPerBarang.set(id, (restoreQtyPerBarang.get(id) || 0) + qty);
+          }
+        });
+
+        const pendingStockUpdates: Array<{ bId: number; newStock: number }> = [];
+        restoreQtyPerBarang.forEach((qty, bId) => {
+          const idx = latestBarangSnapshot.findIndex(b => b.id === bId);
+          if (idx === -1) return;
+          const newStock = Math.max(0, latestBarangSnapshot[idx].stok + qty);
+          pendingStockUpdates.push({ bId, newStock });
+          latestBarangSnapshot[idx] = { ...latestBarangSnapshot[idx], stok: newStock };
+        });
+
+        if (pendingStockUpdates.length > 0) {
+          setBarangList(latestBarangSnapshot);
+          localStorage.setItem('sipersedia_barang_list', JSON.stringify(latestBarangSnapshot));
+          // Sekuensial agar penulisan baseline cadangan (fallback) pada dokumen multi-item aman
+          for (const upd of pendingStockUpdates) {
+            await updateBarangStockRemote(upd.bId, upd.newStock);
+          }
+        }
+      }
+
+      // 4) Tarik ulang data terbaru dari cloud agar stok & daftar dokumen 100% sinkron
+      const syncedBarang = await fetchAndSyncBarang();
+      if (syncedBarang) {
+        latestBarangSnapshot = syncedBarang;
+        setBarangList(syncedBarang);
+      }
+      const syncedTrx = await fetchAndSyncTransaksiKeluar(latestBarangSnapshot);
+      if (syncedTrx) {
+        setTransaksiList(syncedTrx);
+      }
+
+      // Bersihkan cache laporan agar rekap bulanan ikut diperbarui
+      if (typeof window !== 'undefined') {
+        Object.keys(localStorage).forEach(k => {
+          if (k.startsWith('sipersedia_laporan_data_')) localStorage.removeItem(k);
+        });
+      }
+
+      setDeleteCandidate(null);
+      setNotification({
+        type: 'success',
+        message:
+          `Dokumen ${targetDoc} berhasil dihapus` +
+          (shouldRestoreStock ? ' & stok gudang otomatis dikembalikan.' : '.'),
+      });
+      setTimeout(() => setNotification(null), 4500);
+    } finally {
+      (window as any).__stockUpdating = false;
+      setIsDeletingDoc(false);
+    }
+  };
+
   const handlePrint = () => {
     const originalTitle = document.title;
     document.title = ' ';
@@ -1033,6 +1139,22 @@ export default function TransaksiKeluarPage() {
                         <Printer className="w-3.5 h-3.5" />
                         <span>Cetak Surat</span>
                       </button>
+
+                      {/* Tombol Hapus Dokumen — Khusus Admin */}
+                      {isAdmin && (
+                        <button
+                          onClick={() => setDeleteCandidate(trx)}
+                          className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 transition-colors shadow-xs"
+                          title={
+                            status === 'approved'
+                              ? 'Hapus dokumen & kembalikan stok gudang'
+                              : 'Hapus dokumen transaksi'
+                          }
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Hapus</span>
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -1543,6 +1665,66 @@ export default function TransaksiKeluarPage() {
             </div>
           </div>
         </div>
+        );
+      })()}
+
+      {/* Modal Konfirmasi Hapus Dokumen (Khusus Admin) */}
+      {deleteCandidate && isAdmin && (() => {
+        const latestDelTrx =
+          transaksiList.find(
+            t => t.id === deleteCandidate.id || t.no_dokumen === deleteCandidate.no_dokumen
+          ) || deleteCandidate;
+        const isApprovedDel = (latestDelTrx.status || 'approved') === 'approved';
+        return (
+          <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 animate-fade-in">
+            <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm animate-slide-in-up p-5 space-y-4">
+              <div className="w-12 h-12 rounded-2xl bg-red-50 border border-red-100 text-red-500 flex items-center justify-center mx-auto">
+                <AlertTriangle className="w-6 h-6" />
+              </div>
+              <div className="text-center">
+                <h3 className="text-base font-bold text-dark-800">Hapus Dokumen Pengeluaran?</h3>
+                <p className="text-xs text-dark-500 mt-1 leading-relaxed">
+                  Apakah Anda yakin ingin menghapus dokumen{' '}
+                  <strong className="text-dark-800 font-mono">&quot;{latestDelTrx.no_dokumen}&quot;</strong>
+                  {latestDelTrx.nama_tim ? ` (${latestDelTrx.nama_tim})` : ''}?
+                </p>
+                {isApprovedDel ? (
+                  <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 p-2.5 rounded-lg mt-2.5 leading-relaxed">
+                    Dokumen ini sudah disetujui. Stok master barang akan otomatis <strong>dikembalikan</strong> sesuai jumlah barang pada dokumen ini.
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-dark-500 bg-dark-50 border border-dark-100 p-2 rounded-lg mt-2.5">
+                    Dokumen ini belum memotong stok, sehingga stok gudang tidak berubah.
+                  </p>
+                )}
+              </div>
+              <div className="flex items-center justify-center gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setDeleteCandidate(null)}
+                  disabled={isDeletingDoc}
+                  className="btn-secondary text-xs flex-1 disabled:opacity-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmDelete}
+                  disabled={isDeletingDoc}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold text-white bg-red-600 hover:bg-red-700 transition-all flex-1 shadow-sm active:scale-95 disabled:opacity-60"
+                >
+                  {isDeletingDoc ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      <span>Menghapus...</span>
+                    </>
+                  ) : (
+                    <span>Ya, Hapus</span>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
         );
       })()}
 
