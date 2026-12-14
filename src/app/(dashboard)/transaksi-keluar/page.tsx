@@ -47,6 +47,7 @@ export default function TransaksiKeluarPage() {
   const [editDocError, setEditDocError] = useState<string | null>(null);
   const [deleteCandidate, setDeleteCandidate] = useState<TransaksiKeluar | null>(null);
   const [isDeletingDoc, setIsDeletingDoc] = useState<boolean>(false);
+  const [deleteFromLastItem, setDeleteFromLastItem] = useState<boolean>(false);
 
   const [timList, setTimList] = useState<TimPemohon[]>(() => {
     if (typeof window !== 'undefined') {
@@ -218,6 +219,10 @@ export default function TransaksiKeluarPage() {
     const docStatus = trx.status || 'approved';
     return docStatus === 'pending' || (isAdmin && docStatus === 'approved');
   };
+  const canDeleteDoc = (trx: TransaksiKeluar) => {
+    const docStatus = trx.status || 'approved';
+    return isAdmin || (isUser && docStatus === 'pending');
+  };
 
   const filtered = transaksiList.filter(t => {
     const matchSearch = t.no_dokumen.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -346,7 +351,14 @@ export default function TransaksiKeluarPage() {
   };
 
   const handleRemoveEditDocItemRow = (index: number) => {
-    setEditDocItems(prev => (prev.length > 1 ? prev.filter((_, idx) => idx !== index) : prev));
+    if (editDocItems.length > 1) {
+      setEditDocItems(prev => prev.filter((_, idx) => idx !== index));
+      return;
+    }
+    if (editDocTarget && canDeleteDoc(editDocTarget)) {
+      setDeleteFromLastItem(true);
+      setDeleteCandidate(editDocTarget);
+    }
   };
 
   const handleEditDocItemChange = (index: number, field: keyof FormItem, value: any) => {
@@ -748,7 +760,7 @@ export default function TransaksiKeluarPage() {
   };
 
   const handleConfirmDelete = async () => {
-    if (!isAdmin || !deleteCandidate || isDeletingDoc) return;
+    if (!deleteCandidate || isDeletingDoc) return;
 
     const latestTrx =
       transaksiList.find(
@@ -756,6 +768,22 @@ export default function TransaksiKeluarPage() {
       ) || deleteCandidate;
     const targetDoc = latestTrx.no_dokumen;
     const targetStatus = latestTrx.status || 'approved';
+
+    // Proteksi hak akses & race condition: Pegawai hanya boleh menghapus dokumen pending
+    if (!canDeleteDoc(latestTrx)) {
+      setDeleteCandidate(null);
+      setDeleteFromLastItem(false);
+      setEditDocTarget(prev =>
+        prev && (prev.id === latestTrx.id || prev.no_dokumen === targetDoc) ? null : prev
+      );
+      setNotification({
+        type: 'error',
+        message: `Dokumen ${targetDoc} sudah diproses admin (${targetStatus === 'approved' ? 'disetujui' : 'ditolak'}) — tidak dapat dihapus.`,
+      });
+      setTimeout(() => setNotification(null), 5000);
+      return;
+    }
+
     const shouldRestoreStock = targetStatus === 'approved';
 
     setIsDeletingDoc(true);
@@ -766,6 +794,7 @@ export default function TransaksiKeluarPage() {
       const deletedOk = await deleteTransaksiKeluarRemote(targetDoc);
       if (!deletedOk) {
         setDeleteCandidate(null);
+        setDeleteFromLastItem(false);
         setNotification({
           type: 'error',
           message: `Gagal menghapus dokumen ${targetDoc} dari server. Silakan coba lagi.`,
@@ -837,6 +866,7 @@ export default function TransaksiKeluarPage() {
       }
 
       setDeleteCandidate(null);
+      setDeleteFromLastItem(false);
       setNotification({
         type: 'success',
         message:
@@ -1140,10 +1170,13 @@ export default function TransaksiKeluarPage() {
                         <span>Cetak Surat</span>
                       </button>
 
-                      {/* Tombol Hapus Dokumen — Khusus Admin */}
-                      {isAdmin && (
+                      {/* Tombol Hapus Dokumen — Pegawai: hanya pending; Admin: semua status */}
+                      {canDeleteDoc(trx) && (
                         <button
-                          onClick={() => setDeleteCandidate(trx)}
+                          onClick={() => {
+                            setDeleteFromLastItem(false);
+                            setDeleteCandidate(trx);
+                          }}
                           className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 transition-colors shadow-xs"
                           title={
                             status === 'approved'
@@ -1518,16 +1551,18 @@ export default function TransaksiKeluarPage() {
                         <span className="text-[11px] font-bold text-dark-500 uppercase tracking-wide">
                           Item #{idx + 1}
                         </span>
-                        {editDocItems.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveEditDocItemRow(idx)}
-                            className="p-1 rounded-md text-red-500 hover:bg-red-50 transition-colors"
-                            title="Hapus baris barang ini"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveEditDocItemRow(idx)}
+                          className="p-1 rounded-md text-red-500 hover:bg-red-50 transition-colors"
+                          title={
+                            editDocItems.length > 1
+                              ? 'Hapus baris barang ini'
+                              : 'Hapus barang terakhir (menghapus seluruh dokumen)'
+                          }
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
 
                       <div>
@@ -1668,25 +1703,37 @@ export default function TransaksiKeluarPage() {
         );
       })()}
 
-      {/* Modal Konfirmasi Hapus Dokumen (Khusus Admin) */}
-      {deleteCandidate && isAdmin && (() => {
+      {/* Modal Konfirmasi Hapus Dokumen (Pegawai: pending; Admin: semua status) */}
+      {deleteCandidate && canDeleteDoc(deleteCandidate) && (() => {
         const latestDelTrx =
           transaksiList.find(
             t => t.id === deleteCandidate.id || t.no_dokumen === deleteCandidate.no_dokumen
           ) || deleteCandidate;
         const isApprovedDel = (latestDelTrx.status || 'approved') === 'approved';
         return (
-          <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 animate-fade-in">
+          <div className="fixed inset-0 bg-black/50 z-[60] flex items-center justify-center p-4 animate-fade-in">
             <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm animate-slide-in-up p-5 space-y-4">
               <div className="w-12 h-12 rounded-2xl bg-red-50 border border-red-100 text-red-500 flex items-center justify-center mx-auto">
                 <AlertTriangle className="w-6 h-6" />
               </div>
               <div className="text-center">
-                <h3 className="text-base font-bold text-dark-800">Hapus Dokumen Pengeluaran?</h3>
+                <h3 className="text-base font-bold text-dark-800">
+                  {deleteFromLastItem ? 'Hapus Barang Terakhir & Dokumen?' : 'Hapus Dokumen Transaksi?'}
+                </h3>
                 <p className="text-xs text-dark-500 mt-1 leading-relaxed">
-                  Apakah Anda yakin ingin menghapus dokumen{' '}
-                  <strong className="text-dark-800 font-mono">&quot;{latestDelTrx.no_dokumen}&quot;</strong>
-                  {latestDelTrx.nama_tim ? ` (${latestDelTrx.nama_tim})` : ''}?
+                  {deleteFromLastItem ? (
+                    <>
+                      Ini adalah barang terakhir pada dokumen{' '}
+                      <strong className="text-dark-800 font-mono">&quot;{latestDelTrx.no_dokumen}&quot;</strong>.
+                      Menghapusnya akan menghapus seluruh dokumen transaksi ini. Lanjutkan?
+                    </>
+                  ) : (
+                    <>
+                      Apakah Anda yakin ingin menghapus dokumen{' '}
+                      <strong className="text-dark-800 font-mono">&quot;{latestDelTrx.no_dokumen}&quot;</strong>
+                      {latestDelTrx.nama_tim ? ` (${latestDelTrx.nama_tim})` : ''}?
+                    </>
+                  )}
                 </p>
                 {isApprovedDel ? (
                   <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 p-2.5 rounded-lg mt-2.5 leading-relaxed">
@@ -1701,7 +1748,10 @@ export default function TransaksiKeluarPage() {
               <div className="flex items-center justify-center gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setDeleteCandidate(null)}
+                  onClick={() => {
+                    setDeleteCandidate(null);
+                    setDeleteFromLastItem(false);
+                  }}
                   disabled={isDeletingDoc}
                   className="btn-secondary text-xs flex-1 disabled:opacity-50"
                 >
